@@ -58,7 +58,8 @@ pub struct ImportPreviewSample {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportPreview {
     /// Machine-readable format id: `mbox`, `eml`, `whatsapp`,
-    /// `telegram`, `signal`, `discord`, `messenger`, or `jsonl`.
+    /// `telegram`, `signal`, `discord`, `messenger`, `jsonl`, or
+    /// `google_chat`.
     pub kind: String,
     /// The dedup namespace the import will store under (`source.name()`).
     pub source: String,
@@ -160,6 +161,7 @@ fn format_name(format: ChatFormat) -> &'static str {
         ChatFormat::Messenger => "messenger",
         ChatFormat::Jsonl => "jsonl",
         ChatFormat::IMessage => "imessage",
+        ChatFormat::GoogleChat => "google_chat",
     }
 }
 
@@ -201,6 +203,13 @@ fn resolve_dir_source(root: &Path, display: &Path) -> Result<PreviewSource> {
                 // root the import's media pass resolves against
                 // ([`messenger_export_root`]).
                 Some(messenger_export_root(&file))
+            } else if format == ChatFormat::GoogleChat {
+                // Google Chat references name files in the picked
+                // tree's conversation folders (a bare-file pick: the
+                // folder it sits in) — the same root the import's
+                // media pass resolves against
+                // ([`google_chat_export_root`]).
+                Some(crate::google_chat::google_chat_export_root(&file))
             } else {
                 Some(
                     file.parent()
@@ -420,10 +429,11 @@ fn media_refs_of(kind: &str, raw_json: &str, export_root: Option<&Path>) -> (u64
     if whatsapp {
         return (1, 0);
     }
-    // Signal attachments: a named `attachments` entry is a reference
-    // (the media pass matches it fuzzily by name, so absence is never
-    // claimed); name-less entries (voice notes) resolve nothing.
-    let signal = kind == "signal"
+    // Signal and Google Chat attachments: a named `attachments` entry
+    // is a reference (both media passes match it fuzzily by name, so
+    // absence is never claimed); name-less entries (Signal voice
+    // notes) resolve nothing.
+    let named_attachments = (kind == "signal" || kind == "google_chat")
         && obj
             .get("attachments")
             .and_then(Value::as_array)
@@ -435,7 +445,7 @@ fn media_refs_of(kind: &str, raw_json: &str, export_root: Option<&Path>) -> (u64
                         .is_some_and(|n| !n.is_empty())
                 })
             });
-    if signal {
+    if named_attachments {
         return (1, 0);
     }
     // JSON Lines rows carry their media as already-stored `media`

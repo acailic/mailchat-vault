@@ -126,6 +126,7 @@ pub mod export_html;
 pub mod export_manifest;
 pub mod extract;
 pub mod files;
+pub mod google_chat;
 pub mod health;
 pub mod imap;
 pub mod imap_coordinator;

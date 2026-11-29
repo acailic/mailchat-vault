@@ -280,6 +280,11 @@ pub enum MediaKind {
     /// (`photos`/`videos`/… arrays, the single-object `sticker`) are
     /// root-relative and resolve against the DYI export root.
     Messenger,
+    /// Google Chat (Takeout): attachment references in `raw_json`
+    /// (`attachments` entries, `fileName` only) name files that sit in
+    /// the conversation folders of the export tree — the same
+    /// name-matching contract Signal's pass implements.
+    GoogleChat,
 }
 
 /// The media pass configuration of one bounded run (M4.2): which
@@ -706,6 +711,14 @@ impl RunState<'_, '_> {
                         summary.missing += mail_media.missing;
                     }
                     MediaKind::Messenger => crate::media::extract_messenger(
+                        &mut self.batch,
+                        pass.export_root,
+                        pass.data_dir,
+                        summary,
+                        &mut self.media_budget,
+                        &mut self.consumed_paths,
+                    )?,
+                    MediaKind::GoogleChat => crate::media::extract_google_chat(
                         &mut self.batch,
                         pass.export_root,
                         pass.data_dir,

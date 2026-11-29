@@ -685,6 +685,34 @@ pub fn extract_signal(
     Ok(())
 }
 
+/// Extract media for a Google Chat (Takeout) export: the attachment
+/// references a transcript message records (its
+/// `X-Google-Chat-Attachment` headers, carried into `raw_json` as
+/// named `attachments` entries) name files that sit in the export
+/// tree's conversation folders — the documented Takeout layout keeps
+/// attachment bytes as files next to the transcript — so each name is
+/// matched against a bounded walk of the tree by full name
+/// (ASCII-case-insensitively), then by stem. A reference whose file
+/// is absent is recorded as a missing entry, never dropped — the
+/// missing entries the import receipt counts as `files_missing`.
+///
+/// The reference shape is the one [`crate::google_chat`] writes: the
+/// named `attachments` array of Signal's raw objects, with no
+/// embedded bytes. The resolution contract is therefore the same one
+/// Signal's pass implements, and the shared machinery runs unchanged.
+/// `export_root` is the export root the pick resolved to (the picked
+/// tree, or the conversation folder a bare transcript file sits in).
+pub fn extract_google_chat(
+    messages: &mut [NewMessage],
+    export_root: &Path,
+    data_dir: &Path,
+    summary: &mut MediaSummary,
+    budget: &mut Capacity,
+    consumed: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    extract_signal(messages, export_root, data_dir, summary, budget, consumed)
+}
+
 /// The resolvable attachment entries of one Signal message object, in
 /// array order: `(fileName, contentType)` of every top-level
 /// `attachments` entry carrying a non-empty `fileName`. Name-less

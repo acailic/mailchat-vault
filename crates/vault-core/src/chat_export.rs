@@ -18,6 +18,10 @@ use crate::bounded::{
 use crate::discord::{
     is_discord_export, is_discord_export_dir, is_discord_export_reader, DiscordSource,
 };
+use crate::google_chat::{
+    google_chat_export_root, is_google_chat_export, is_google_chat_export_dir,
+    is_google_chat_export_reader, GoogleChatSource,
+};
 use crate::imessage::{is_imessage_chat_db, IMessageSource, SQLITE_HEADER};
 use crate::import_bounds::{expand_zip_bounded, verify_input_fingerprint, ImportBounds};
 use crate::ingest::IngestSummary;
@@ -48,6 +52,13 @@ pub enum ChatFormat {
     /// iMessage adapter copies the file before opening it (see
     /// [`crate::imessage`]).
     IMessage,
+    /// A Google Chat (Takeout) export: mbox-shaped conversation
+    /// transcripts under a `Google Chat/Groups/` tree (the picked
+    /// directory case), or one transcript file picked through this
+    /// path. A generic `.mbox` pick keeps routing to the mail import —
+    /// this format is claimed only when the content carries the
+    /// transcript markers (see [`crate::google_chat`]).
+    GoogleChat,
 }
 
 /// Detect which chat export format `bytes` hold, if any.
@@ -62,10 +73,12 @@ pub enum ChatFormat {
 /// conversation export; otherwise a Telegram `messages` array
 /// decides, then a WhatsApp header within the first lines; a
 /// first line shaped like the app's own JSON Lines export rows (an
-/// object with `source` + `external_id`) claims it; last, a SQLite
+/// object with `source` + `external_id`) claims it; a SQLite
 /// file header claims the iMessage store (a byte-level check only —
-/// no database is opened for detection). Anything else returns
-/// `None`.
+/// no database is opened for detection); last, an mbox led by a
+/// `From ` separator whose first message is addressed to a
+/// `<conversation>@chat.google.com` address is a Google Chat Takeout
+/// transcript. Anything else returns `None`.
 pub fn detect_chat_format(bytes: &[u8]) -> Option<ChatFormat> {
     if is_discord_export(bytes) {
         return Some(ChatFormat::Discord);
@@ -88,6 +101,9 @@ pub fn detect_chat_format(bytes: &[u8]) -> Option<ChatFormat> {
     if is_imessage_chat_db(bytes) {
         return Some(ChatFormat::IMessage);
     }
+    if is_google_chat_export(bytes) {
+        return Some(ChatFormat::GoogleChat);
+    }
     None
 }
 
@@ -95,7 +111,8 @@ pub fn detect_chat_format(bytes: &[u8]) -> Option<ChatFormat> {
 /// the format probes' bounded views (the JSON walkers skip `messages`
 /// element by element; WhatsApp only looks at the first 30 lines), so an
 /// arbitrarily large export is detected without loading it (M2.2). The
-/// iMessage probe reads only the 16-byte SQLite header.
+/// iMessage probe reads only the 16-byte SQLite header; the Google Chat
+/// probe reads only the first message's header block.
 pub fn detect_chat_format_reader(path: &Path) -> Result<Option<ChatFormat>> {
     let file = fs::File::open(path)?;
     let mut file = std::io::BufReader::new(file);
@@ -130,6 +147,10 @@ pub fn detect_chat_format_reader(path: &Path) -> Result<Option<ChatFormat>> {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
         Err(e) => return Err(e.into()),
+    }
+    file.rewind()?;
+    if is_google_chat_export_reader(&mut file) {
+        return Ok(Some(ChatFormat::GoogleChat));
     }
     Ok(None)
 }
@@ -167,15 +188,17 @@ impl From<BoundedOutcome> for ChatImportOutcome {
 
 /// Resolve the picked path to the export file: `result.json` inside a
 /// picked directory, the picked directory itself when it is a Discord
-/// Data Package or a Messenger DYI tree (the export root, `messages/`,
-/// `messages/inbox/`, or a thread folder — its `message_*.json` parts
-/// merge into one thread), or the picked file itself. A directory whose
-/// immediate entries hold no export may descend a single subdirectory
-/// chain (exports are commonly wrapped — `ChatExport…/result.json`
-/// inside a Telegram ZIP), and a directory holding exactly one
-/// recognizable export file next to media folders resolves to that file
-/// (a WhatsApp ZIP: the `.txt` plus `photos/`…). Hidden entries
-/// (`.`-prefixed, `__MACOSX/`, AppleDouble `._*`) never count.
+/// Data Package, a Messenger DYI tree, or a Google Chat Takeout tree
+/// (the export root, `messages/`, `messages/inbox/`, or a thread folder
+/// — its `message_*.json` parts merge into one thread — for Messenger;
+/// the `Google Chat/` folder, `Groups/`, or one conversation folder for
+/// Google Chat), or the picked file itself. A directory whose immediate
+/// entries hold no export may descend a single subdirectory chain
+/// (exports are commonly wrapped — `ChatExport…/result.json` inside a
+/// Telegram ZIP), and a directory holding exactly one recognizable
+/// export file next to media folders resolves to that file (a WhatsApp
+/// ZIP: the `.txt` plus `photos/`…). Hidden entries (`.`-prefixed,
+/// `__MACOSX/`, AppleDouble `._*`) never count.
 fn resolve_export_file(picked: &Path) -> Result<PathBuf> {
     if picked.is_dir() {
         let mut dir = picked.to_path_buf();
@@ -190,6 +213,9 @@ fn resolve_export_file(picked: &Path) -> Result<PathBuf> {
                 return Ok(dir);
             }
             if is_messenger_export_dir(&dir) {
+                return Ok(dir);
+            }
+            if is_google_chat_export_dir(&dir) {
                 return Ok(dir);
             }
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -245,7 +271,7 @@ fn resolve_export_file(picked: &Path) -> Result<PathBuf> {
                 continue;
             }
             return Err(Error::ChatImport(format!(
-                "unrecognized chat export format: {} (expected a directory containing a Telegram result.json, a Discord Data Package, a Messenger message_*.json, or a single export file)",
+                "unrecognized chat export format: {} (expected a directory containing a Telegram result.json, a Discord Data Package, a Messenger message_*.json, a Google Chat Takeout export folder, or a single export file)",
                 picked.display()
             )));
         }
@@ -259,8 +285,9 @@ fn resolve_export_file(picked: &Path) -> Result<PathBuf> {
 
 /// Resolve a picked path to its format and its **streaming** source (the
 /// bounded counterpart of `import`'s detection step). A directory pick is
-/// a Discord Data Package or a Messenger DYI tree by this point
-/// (`resolve_export_file` returns the dir itself only in those cases).
+/// a Discord Data Package, a Google Chat Takeout tree, or a Messenger
+/// DYI tree by this point (`resolve_export_file` returns the dir itself
+/// only in those cases).
 pub fn resolve_stream_source(
     picked: &Path,
     confirmed_zone: Option<&str>,
@@ -271,12 +298,16 @@ pub fn resolve_stream_source(
             let source = DiscordSource::new(file.clone());
             return Ok((ChatFormat::Discord, file, Box::new(source)));
         }
+        if is_google_chat_export_dir(&file) {
+            let source = GoogleChatSource::new(file.clone());
+            return Ok((ChatFormat::GoogleChat, file, Box::new(source)));
+        }
         let source = MessengerSource::new(file.clone());
         return Ok((ChatFormat::Messenger, file, Box::new(source)));
     }
     let format = detect_chat_format_reader(&file)?.ok_or_else(|| {
         Error::ChatImport(format!(
-            "unrecognized chat export format: {} (expected a WhatsApp .txt export, a Telegram result.json, a Messenger message_*.json, a Signal conversation .json, a Discord messages.json, a JSON Lines .jsonl export, or an iMessage chat.db)",
+            "unrecognized chat export format: {} (expected a WhatsApp .txt export, a Telegram result.json, a Messenger message_*.json, a Signal conversation .json, a Discord messages.json, a JSON Lines .jsonl export, an iMessage chat.db, or a Google Chat Takeout transcript)",
             file.display()
         ))
     })?;
@@ -305,6 +336,7 @@ pub fn resolve_stream_source(
         // The adapter copies the picked file before opening it, so
         // the bounded stream never holds the live Messages store.
         ChatFormat::IMessage => Box::new(IMessageSource::new(&file)),
+        ChatFormat::GoogleChat => Box::new(GoogleChatSource::new(&file)),
     };
     Ok((format, file, source))
 }
@@ -342,7 +374,11 @@ impl StreamSource for NamedStreamSource {
 /// pick (directory or `.zip`) configures its media pass at the DYI
 /// export root, so message-referenced files resolve, store, and link
 /// from `raw_json`; a single-file Messenger pick says nothing about
-/// the tree around it, so its references stay in `raw_json` only.
+/// the tree around it, so its references stay in `raw_json` only. A
+/// Google Chat pick (tree or transcript file) runs its media pass at
+/// the export root the pick resolves to, so the attachment files a
+/// transcript references store and link, and referenced-but-absent
+/// files become missing entries the receipt reports.
 ///
 /// A picked `.zip` (M4.1) is expanded first — through the shared
 /// traversal/symlink/capacity fence ([`expand_zip_bounded`]) into an
@@ -426,8 +462,11 @@ pub fn import_bounded_with(
     // canonical; the export file itself must be in that same form.
     let export_file = file.canonicalize()?;
     // The DYI root a Messenger tree pick resolves media against (its
-    // uris are `messages/…`-rooted); the other kinds never read it.
+    // uris are `messages/…`-rooted); the tree a Google Chat pick
+    // resolves names against (attachment files sit in the conversation
+    // folders under it); the other kinds never read them.
     let messenger_root = messenger_export_root(&file);
+    let google_chat_root = google_chat_export_root(&file);
     let mut run = BoundedRun::new(import_id_for("chat-import", &file));
     let export_root = file
         .parent()
@@ -445,12 +484,18 @@ pub fn import_bounded_with(
             // in `raw_json` only (spec decision). iMessage attachments
             // are referenced only — their bytes sit under
             // ~/Library/Attachments until a follow-up grants that
-            // folder, so no media pass runs.
+            // folder, so no media pass runs. Google Chat attachment
+            // references name files in the conversation folder the
+            // transcript sits in, so both file and tree picks resolve
+            // them (a bare-file pick still says nothing about the tree
+            // around the conversation folder — only its own folder is
+            // walked, and the unlinked sweep never runs for it).
             let kind = match format {
                 ChatFormat::Telegram => Some(MediaKind::Telegram),
                 ChatFormat::WhatsApp => Some(MediaKind::WhatsApp),
                 ChatFormat::Signal => Some(MediaKind::Signal),
                 ChatFormat::Messenger if file.is_dir() => Some(MediaKind::Messenger),
+                ChatFormat::GoogleChat => Some(MediaKind::GoogleChat),
                 ChatFormat::Discord
                 | ChatFormat::Messenger
                 | ChatFormat::Jsonl
@@ -469,6 +514,14 @@ pub fn import_bounded_with(
                         // around it. Both sides derive from the same
                         // pick, so the plain comparison is exact.
                         unlinked: tree_pick && messenger_root.as_path() == effective.as_ref(),
+                    }
+                } else if kind == MediaKind::GoogleChat {
+                    MediaPass {
+                        kind,
+                        export_root: google_chat_root.as_path(),
+                        export_file: Some(export_file.as_path()),
+                        data_dir,
+                        unlinked: tree_pick,
                     }
                 } else {
                     MediaPass {
