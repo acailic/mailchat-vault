@@ -1,6 +1,9 @@
 # A11 fixture intake — 2026-11-17
 
 Status: **prerequisite intake record; no application changes implemented by this document**.
+The gate it recorded changed on 2026-11-19 — see the
+[addendum](#addendum--2026-11-19-decision-and-the-google-chat-child-2026-11-29)
+at the end.
 
 The slice intended for this run: a Takeout Google Chat provider module and
 content probes so a real Takeout Google Chat JSON export imports through the
@@ -72,3 +75,66 @@ exact counts are recorded in the pull request's local-verification block. The
 A11 issue body was verified with `gh issue view` after creation. No
 application behavior, performance target, or provider integration was newly
 proven by this record.
+
+---
+
+## Addendum — 2026-11-19 decision and the Google Chat child (2026-11-29)
+
+**The gate changed.** The 2026-11-19 decision on
+[#229](https://github.com/acailic/mailchat-vault/issues/229) replaces the
+wait-for-a-real-export gate with **synthetic fixtures per format**: adapters
+land now against invented fixtures that carry only a format's shape, and real
+sanitized exports become optional hardening follow-ups instead of blockers.
+The decision names the three shapes: Google Chat (Takeout) rides a standard
+`.mbox`; the Skype and Slack JSON export shapes are publicly documented
+(Slack: `messages` arrays with `ts`/`user`/`text` blocks; Skype: export
+`.json` with conversation threads).
+
+**What this slice landed** (the Google Chat child, one provider per ticket
+per the issue's split rule):
+
+- `crates/vault-core/src/google_chat.rs` — the provider module: a byte probe,
+  a streamed-reader probe, the conversation-folder walk, and the
+  `StreamSource`, following the `signal.rs`/`messenger.rs` per-provider
+  pattern. Messages parse through the shared mbox engine (`mbox.rs`); the
+  module adds no mbox parsing of its own.
+- The synthetic format the fixture pins (invented, per the decision — it is
+  **not** a claim about what Takeout actually writes): a `Google
+  Chat/Groups/` tree of conversation folders (`DM_<id>`, `Space_<id>` —
+  folder names mirroring the publicly documented Takeout Google Chat layout
+  as processed by community tooling), one `messages.mbox` per conversation
+  (standard mbox, one RFC 5322 message per chat message), each message
+  addressed `To: <conversation>@chat.google.com` (the conversation identity
+  the Signal-style dedup keys on), and attachment references as
+  `X-Google-Chat-Attachment` headers naming files in the conversation
+  folder.
+- `ChatFormat::GoogleChat` wired through `detect_chat_format`,
+  `detect_chat_format_reader`, `resolve_export_file` (the picked-directory
+  case), `resolve_stream_source`, and the media pass in `chat_export.rs`;
+  `MediaKind::GoogleChat` in `bounded.rs`/`media.rs`; preview support in
+  `preview.rs`. A generic `.mbox` picked directly still routes to the mail
+  importer — the preview's mbox sniff is unchanged, and no Mail/MBOX/EML/ZIP
+  behavior changed.
+- Golden fixture: `tests/e2e/fixtures/google-chat-takeout/Google
+  Chat/Groups/{DM_12345,Space_67890}/…` — two threads, invented senders,
+  bodies, timestamps; one present attachment and one referenced-but-absent
+  attachment. Golden ingest test:
+  `crates/vault-core/tests/google_chat_ingest.rs` (detection, preview,
+  bounded commit with stable identity keys, idempotent re-import,
+  renamed-re-export dedup, missing-media receipt, searchability, and an
+  import of the committed fixture tree itself). All fixture content is
+  synthetic per [CONTRIBUTING](../CONTRIBUTING.md).
+
+**Representativeness limit.** Nothing here was verified against a real
+Google Chat Takeout export — the structure kit this record stopped on is
+still not attached. Real-export verification (including the real
+`messages.json`/`group_info.json` layout community tooling documents, which
+the mbox decision deliberately does not parse, and `Hangouts.json`) is a
+follow-up, tracked with the Skype and Slack children in the #229 comment
+below. Whole-Takeout-ZIP ingestion stays out of scope; users extract or
+select the Chat export directly.
+
+**What unblocks Skype and Slack** is unchanged: a real Skype export archive
+already downloaded by the user (the export window has expired — no shutdown
+urgency), and a Slack workspace export the role/plan permits plus
+documentation of what it omits. Each gets its own ticket at split time.

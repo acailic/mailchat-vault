@@ -73,6 +73,10 @@ pub const GOOGLE_CHAT_SOURCE: &str = "google_chat";
 /// is not an mbox transcript of one).
 const CHAT_DOMAIN: &str = "chat.google.com";
 
+/// The full address suffix ([`CHAT_DOMAIN`] with its `@`), so the
+/// per-message match costs no allocation.
+const CHAT_ADDRESS_SUFFIX: &str = "@chat.google.com";
+
 /// One attachment reference per line: the name of a file the
 /// conversation folder holds (or should hold) — the bytes are never
 /// embedded in the transcript.
@@ -694,12 +698,13 @@ fn conversation_from_to(value: &str) -> Option<(String, Option<String>)> {
         None => (value.split(',').next().unwrap_or(value).trim(), None),
     };
     let address = address.trim();
-    let domain = format!("@{CHAT_DOMAIN}");
     let lowered = address.to_ascii_lowercase();
-    if !lowered.ends_with(&domain) || address.len() <= domain.len() {
+    if !lowered.ends_with(CHAT_ADDRESS_SUFFIX) || address.len() <= CHAT_ADDRESS_SUFFIX.len() {
         return None;
     }
-    let id = address[..address.len() - domain.len()].trim().to_string();
+    let id = address[..address.len() - CHAT_ADDRESS_SUFFIX.len()]
+        .trim()
+        .to_string();
     if id.is_empty() {
         return None;
     }
